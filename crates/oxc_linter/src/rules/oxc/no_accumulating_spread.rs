@@ -181,9 +181,9 @@ fn check_reduce_usage<'a>(
         return;
     }
 
-    // invalid number of parameters to reduce callback
+    // reduce callbacks take (accumulator, currentValue, currentIndex, array)
     let params_count = params.parameters_count();
-    if params_count != 2 {
+    if !(2..=4).contains(&params_count) {
         return;
     }
 
@@ -529,6 +529,9 @@ fn test() {
         "let foo = {}; for (let i of [1,2,3]) { foo = { ...foo, [i]: i }; }",
         "let foo = {}; for (const i of [1,2,3]) { foo = { ...foo, [i]: i }; }",
         "let foo = {}; while (Object.keys(foo).length < 10) { foo = { ...foo, [Object.keys(foo).length]: Object.keys(foo).length }; }",
+        // reduce callbacks that also take the index or array
+        "foo.reduce((acc, bar, index) => [...acc, bar], [])",
+        "foo.reduce((acc, bar, index, array) => ({ ...acc, [bar]: index }), {})",
     ];
 
     Tester::new(NoAccumulatingSpread::NAME, NoAccumulatingSpread::PLUGIN, pass, fail)
