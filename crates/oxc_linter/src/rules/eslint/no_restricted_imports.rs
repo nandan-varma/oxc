@@ -13,13 +13,13 @@ use serde_json::Value;
 use oxc_ast::{
     AstKind,
     ast::{
-        Expression, ImportExpression, StringLiteral, TSImportEqualsDeclaration, TSModuleReference,
+        Expression, ImportExpression, TSImportEqualsDeclaration, TSModuleReference,
     },
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_macros::declare_oxc_lint;
 use oxc_span::Span;
-use oxc_str::CompactStr;
+use oxc_str::{CompactStr, JSStr};
 
 use crate::{
     ModuleRecord,
@@ -787,22 +787,20 @@ impl RestrictedPath {
 
     fn get_string_literal_result(
         &self,
-        literal: &StringLiteral,
+        name: &str,
+        name_span: Span,
         is_type: bool,
     ) -> ImportNameResult {
         if is_type && self.allow_type_imports.is_some_and(|x| x) {
             return ImportNameResult::Allowed;
         }
 
-        let Some(name) = literal.value.as_str() else {
-            return ImportNameResult::Allowed;
-        };
         let name = CompactStr::from(name);
         let unused_name = &CompactStr::from("__<>import_name_that_cant_be_used<>__");
 
         match self.is_name_span_allowed(unused_name) {
             NameSpanAllowedResult::NameDisallowed => {
-                ImportNameResult::NameDisallowed(NameSpan::new(name, literal.span))
+                ImportNameResult::NameDisallowed(NameSpan::new(name, name_span))
             }
             NameSpanAllowedResult::GeneralDisallowed => ImportNameResult::GeneralDisallowed,
             NameSpanAllowedResult::Allowed => ImportNameResult::Allowed,
@@ -894,22 +892,20 @@ impl RestrictedPattern {
 
     fn get_string_literal_result(
         &self,
-        literal: &StringLiteral,
+        name: &str,
+        name_span: Span,
         is_type: bool,
     ) -> ImportNameResult {
         if is_type && self.allow_type_imports.is_some_and(|x| x) {
             return ImportNameResult::Allowed;
         }
 
-        let Some(name) = literal.value.as_str() else {
-            return ImportNameResult::Allowed;
-        };
         let name = CompactStr::from(name);
         let unused_name = &CompactStr::from("__<>import_name_that_cant_be_used<>__");
 
         match self.is_name_span_allowed(unused_name) {
             NameSpanAllowedResult::NameDisallowed => {
-                ImportNameResult::NameDisallowed(NameSpan::new(name, literal.span))
+                ImportNameResult::NameDisallowed(NameSpan::new(name, name_span))
             }
             NameSpanAllowedResult::GeneralDisallowed => ImportNameResult::GeneralDisallowed,
             NameSpanAllowedResult::Allowed => ImportNameResult::Allowed,
@@ -1260,10 +1256,15 @@ impl NoRestrictedImports {
             return;
         };
 
+        let Some(source) = reference.expression.value.as_str() else {
+            return;
+        };
+
         self.report_string_literal_source(
             ctx,
             entry.span,
-            &reference.expression,
+            source,
+            reference.expression.span,
             entry.import_kind.is_type(),
             false,
         );
@@ -1274,30 +1275,40 @@ impl NoRestrictedImports {
         ctx: &LintContext<'_>,
         import_expression: &ImportExpression,
     ) {
-        // Only string-literal sources are checkable; `import(bar)`, `import('a' + b)` are ignored.
-        let Expression::StringLiteral(source) = &import_expression.source else {
+        // Only static sources are checkable: string literals and templates without substitutions.
+        // `import(bar)`, `import('a' + b)` and `` import(`${a}`) `` are ignored.
+        let (source, source_span) = match &import_expression.source {
+            Expression::StringLiteral(literal) => (literal.value.as_str(), literal.span),
+            Expression::TemplateLiteral(template) => (template.single_quasi().and_then(JSStr::as_str), template.span),
+            _ => return,
+        };
+        let Some(source) = source else {
             return;
         };
 
         // `is_type` is `false` (a runtime `import()` is never a type import); `is_dynamic_import`
         // is `true` so name-scoped restrictions are skipped.
-        self.report_string_literal_source(ctx, import_expression.span, source, false, true);
+        self.report_string_literal_source(
+            ctx,
+            import_expression.span,
+            source,
+            source_span,
+            false,
+            true,
+        );
     }
 
-    /// Checks a string-literal module source against the configured `paths` and `patterns`.
+    /// Checks a static module source against the configured `paths` and `patterns`.
     /// Shared by `import x = require('…')` and dynamic `import('…')`.
     fn report_string_literal_source(
         &self,
         ctx: &LintContext<'_>,
         span: Span,
-        source_literal: &StringLiteral,
+        source: &str,
+        source_span: Span,
         is_type: bool,
         is_dynamic_import: bool,
     ) {
-        let Some(source) = source_literal.value.as_str() else {
-            return;
-        };
-
         for path in &self.paths {
             if source != path.name.as_str() {
                 continue;
@@ -1311,7 +1322,7 @@ impl NoRestrictedImports {
                 continue;
             }
 
-            let result = &path.get_string_literal_result(source_literal, is_type);
+            let result = &path.get_string_literal_result(source, source_span, is_type);
 
             if *result == ImportNameResult::Allowed {
                 continue;
@@ -1336,7 +1347,7 @@ impl NoRestrictedImports {
                 continue;
             }
 
-            let result = &pattern.get_string_literal_result(source_literal, is_type);
+            let result = &pattern.get_string_literal_result(source, source_span, is_type);
 
             if *result == ImportNameResult::Allowed {
                 continue;
@@ -2036,7 +2047,8 @@ fn test() {
         ("import('foo/bar');", Some(serde_json::json!([{ "patterns": ["foo/baz"] }]))),
         // non-literal dynamic import sources are ignored
         ("import(foo);", Some(serde_json::json!(["foo"]))),
-        ("import(`foo`);", Some(serde_json::json!(["foo"]))),
+        ("import(`${foo}`);", Some(serde_json::json!(["foo"]))),
+        ("import(`foo${bar}`);", Some(serde_json::json!(["foo"]))),
         ("import('foo' + bar);", Some(serde_json::json!(["foo"]))),
         // `importNames` / `allowImportNames` do not apply to dynamic imports, so a name-scoped
         // path/pattern restriction never fires on `import('...')`
@@ -3332,6 +3344,10 @@ fn test() {
         ),
         // dynamic `import()` with a string-literal source
         ("import('fs');", Some(serde_json::json!(["fs"]))),
+        // template literals without substitutions are static sources too
+        ("import(`fs`);", Some(serde_json::json!(["fs"]))),
+        ("import(`node:http`);", Some(serde_json::json!([{ "paths": ["node:http"] }]))),
+        ("import(`foo/bar`);", Some(serde_json::json!([{ "patterns": ["foo/*"] }]))),
         ("import('foo/bar');", Some(serde_json::json!([{ "patterns": ["foo/*"] }]))),
         (
             "import('@anthropic-ai/sdk');",
